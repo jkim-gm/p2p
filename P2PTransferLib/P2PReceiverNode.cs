@@ -66,6 +66,8 @@ namespace P2PTransferLib
                 if (Status == TransferStatus.Completed) return "전송완료";
                 if (Status == TransferStatus.FileMissing) return "파일없음";
                 if (Status == TransferStatus.Cancelled) return "취소됨";
+                if (Status == TransferStatus.PausedBySender) return IsExpired ? "송신자 일시정지 (만료됨)" : "송신자 일시정지";
+                if (Status == TransferStatus.Disconnected) return IsExpired ? "연결 끊김 (만료됨)" : "연결 끊김 (이어받기 가능)";
                 if (ExpireTimeUtc == DateTime.MinValue) return "확인중";
                 if (IsExpired) return "00:00 (만료됨)";
                 var rem = RemainingValidTime;
@@ -75,6 +77,7 @@ namespace P2PTransferLib
 
         /// <summary>
         /// 다운로드 완료된 파일이 디스크에서 삭제/이동되었는지 및 유효시간이 만료되었는지 최신 상태로 갱신합니다.
+        /// (단, 이미 다운로드 중(Transferring/Merging)인 전송은 만료 시간이 지나도 끝까지 계속 진행됩니다.)
         /// </summary>
         public void RefreshStatus()
         {
@@ -88,7 +91,7 @@ namespace P2PTransferLib
 
             if (Status != TransferStatus.Completed && Status != TransferStatus.FileMissing &&
                 Status != TransferStatus.Cancelled && Status != TransferStatus.Transferring &&
-                IsExpired)
+                Status != TransferStatus.Merging && IsExpired)
             {
                 Status = TransferStatus.Expired;
             }
@@ -96,11 +99,14 @@ namespace P2PTransferLib
 
         internal TcpClient Client { get; set; }
         internal NetworkStream Stream { get; set; }
+        internal P2PCryptoSession Crypto { get; set; }
         internal SemaphoreSlim WriteLock { get; } = new SemaphoreSlim(1, 1);
         internal CancellationTokenSource Cts { get; set; }
         internal long LastProgressTick { get; set; }
-        internal bool IsPaused { get; set; }
+        internal bool IsPaused { get; set; }          // 수신자(본인)가 일시정지함
+        internal bool IsPausedBySender { get; set; }  // 송신자가 일시정지함
         internal bool IsCancelled { get; set; }
+        internal bool IsTerminatedByControl { get; set; }
     }
 
     /// <summary>
@@ -120,6 +126,11 @@ namespace P2PTransferLib
         /// 수신 중(Transferring)일 때 OnProgress 이벤트 및 로그를 발생시키는 최소 시간 간격 (밀리초 단위, 기본값: 500ms = 0.5초)
         /// </summary>
         public double ProgressIntervalMs { get; set; } = 500.0;
+
+        /// <summary>
+        /// 수신 등록 파일의 기본 유효시간 (기본값: 30분, 서버 HandshakeAck 수신 시 서버의 실제 만료시각으로 자동 동기화됨)
+        /// </summary>
+        public TimeSpan ValidDuration { get; set; } = TimeSpan.FromMinutes(30);
 
         /// <summary>
         /// 서버 접속 타임아웃 (밀리초 단위, 기본 5000ms = 5초)
@@ -172,7 +183,11 @@ namespace P2PTransferLib
         public List<P2PReceiverItem> GetActiveReceiverList(string chId = null)
         {
             return GetReceiverList(chId)
-                .Where(x => x.Status == TransferStatus.WaitingQueue || x.Status == TransferStatus.Transferring || x.Status == TransferStatus.Paused || x.Status == TransferStatus.Merging)
+                .Where(x => x.Status == TransferStatus.WaitingQueue ||
+                            x.Status == TransferStatus.Transferring ||
+                            x.Status == TransferStatus.Paused ||
+                            x.Status == TransferStatus.PausedBySender ||
+                            x.Status == TransferStatus.Merging)
                 .ToList();
         }
 
@@ -350,14 +365,24 @@ namespace P2PTransferLib
                     };
 
                     using (var cts = new CancellationTokenSource(ConnectTimeoutMs))
+                    using (var crypto = await P2PCryptoSession.CreateAsClientAsync(stream, cts.Token).ConfigureAwait(false))
                     {
-                        await FrameStreamHelper.WriteControlFrameAsync(stream, P2PCommand.QueryMetaOnly, 0, FrameStreamHelper.SerializeJson(hsReq), cts.Token).ConfigureAwait(false);
-                        P2PFrame ackFrame = await FrameStreamHelper.ReadFrameAsync(stream, cts.Token).ConfigureAwait(false);
+                        await FrameStreamHelper.WriteControlFrameAsync(stream, crypto, P2PCommand.QueryMetaOnly, 0, FrameStreamHelper.SerializeJson(hsReq), cts.Token).ConfigureAwait(false);
+                        P2PFrame ackFrame = await FrameStreamHelper.ReadFrameAsync(stream, crypto, cts.Token).ConfigureAwait(false);
 
                         if (ackFrame == null)
                         {
                             result.SummaryMessage = "서버로부터 파일 정보 응답을 받지 못했습니다.";
                             Log("[사전 조회 오류] " + result.SummaryMessage);
+                            return result;
+                        }
+
+                        if (ackFrame.Command == P2PCommand.Cancel)
+                        {
+                            result.SummaryMessage = string.IsNullOrWhiteSpace(ackFrame.GetPayloadText())
+                                ? "송신자에 의해 전송이 취소된 파일입니다."
+                                : ackFrame.GetPayloadText();
+                            Log("[사전 조회 안내] " + result.SummaryMessage);
                             return result;
                         }
 
@@ -392,8 +417,191 @@ namespace P2PTransferLib
         }
 
         /// <summary>
-        /// 새로운 수신 작업(P2PReceiverItem)을 리스트에 자동 추가하고 백그라운드에서 다운로드를 시작합니다.
-        /// 잘못된 입력값(포트, IP, 빈 msgID, 잘못된 폴더 경로 등)이 들어와도 예외로 프로그램이 죽지 않고 상세 오류 메시지를 출력합니다.
+        /// [1단계: 수신 파일 등록]
+        /// 다운로드할 파일 정보(서버 주소, 사번/이름, chID, msgID, 저장 폴더 등)를 수신 목록에 등록만 합니다. (다운로드는 아직 시작하지 않음)
+        /// 등록 후 실제 다운로드를 시작하려면 StartDownloadAsync(chId, msgId)를 호출하세요.
+        /// </summary>
+        public P2PReceiverItem RegisterReceiveFile(
+            string serverIp,
+            int serverPort,
+            string peerId,
+            string peerName,
+            string chId,
+            string msgId,
+            string downloadFolder,
+            string fileName = null,
+            long fileSize = 0,
+            DateTime? expireTimeUtc = null)
+        {
+            TryRegisterReceiveFile(
+                serverIp, serverPort, peerId, peerName, chId, msgId, downloadFolder,
+                out P2PReceiverItem item, out _, fileName, fileSize, expireTimeUtc);
+            return item;
+        }
+
+        /// <summary>
+        /// [1단계: 안전한 수신 파일 등록]
+        /// 성공 여부(bool)와 실패/중복 사유(errorMessage)를 함께 반환합니다. (다운로드는 아직 시작하지 않음)
+        /// </summary>
+        public bool TryRegisterReceiveFile(
+            string serverIp,
+            int serverPort,
+            string peerId,
+            string peerName,
+            string chId,
+            string msgId,
+            string downloadFolder,
+            out P2PReceiverItem registeredItem,
+            out string errorMessage,
+            string fileName = null,
+            long fileSize = 0,
+            DateTime? expireTimeUtc = null)
+        {
+            registeredItem = null;
+            errorMessage = null;
+
+            if (string.IsNullOrWhiteSpace(serverIp)) serverIp = "127.0.0.1";
+            if (string.IsNullOrWhiteSpace(peerId)) peerId = "EMP_001";
+            if (string.IsNullOrWhiteSpace(peerName)) peerName = "홍길동";
+            if (string.IsNullOrWhiteSpace(chId)) chId = "DEFAULT_CH";
+            if (string.IsNullOrWhiteSpace(downloadFolder))
+                downloadFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Downloads");
+
+            if (!ValidateConnectionParameters(serverIp, serverPort, peerId, peerName, chId, msgId, downloadFolder, out errorMessage))
+            {
+                return false;
+            }
+
+            string normFolder = P2PFileWatchManager.NormalizePath(downloadFolder);
+            string cleanChId = chId.Trim();
+            string cleanMsgId = msgId.Trim();
+            string taskKey = $"{cleanChId}_{cleanMsgId}";
+
+            string inheritedSavedPath = null;
+            string inheritedPartPath = null;
+            string inheritedFileName = !string.IsNullOrWhiteSpace(fileName) ? fileName.Trim() : null;
+
+            if (_receiverMap.TryGetValue(taskKey, out var existing))
+            {
+                existing.RefreshStatus();
+
+                // 이미 등록되어 대기(Ready) 중이거나 활성 진행 중인 동일 항목이면 중복 등록 무시
+                bool isStillOpen =
+                    existing.Status == TransferStatus.Ready ||
+                    existing.Status == TransferStatus.WaitingQueue ||
+                    existing.Status == TransferStatus.Transferring ||
+                    existing.Status == TransferStatus.Paused ||
+                    existing.Status == TransferStatus.PausedBySender ||
+                    existing.Status == TransferStatus.Merging;
+
+                if (isStillOpen && string.Equals(existing.DownloadFolder, normFolder, StringComparison.OrdinalIgnoreCase))
+                {
+                    registeredItem = existing;
+                    errorMessage = $"이미 동일한 수신 항목(chID:'{cleanChId}', msgID:'{cleanMsgId}', 폴더:'{normFolder}')이 등록되어 있어 중복 등록을 건너뜁니다. (현재 상태:{existing.Status})";
+                    Log("[중복 수신 등록 무시] " + errorMessage);
+                    return false;
+                }
+
+                // 이전 비활성 세션 정리
+                try { existing.Cts?.Cancel(); } catch { }
+                try { existing.Client?.Close(); } catch { }
+
+                if (existing.Status != TransferStatus.Completed && existing.Status != TransferStatus.Cancelled &&
+                    !string.IsNullOrEmpty(existing.PartFilePath) && File.Exists(existing.PartFilePath))
+                {
+                    inheritedSavedPath = existing.SavedFilePath;
+                    inheritedPartPath = existing.PartFilePath;
+                    if (string.IsNullOrEmpty(inheritedFileName))
+                    {
+                        inheritedFileName = existing.FileName;
+                    }
+                }
+            }
+
+            const int defaultChunkSize = 64 * 1024;
+            int totalChunks = fileSize > 0 ? Math.Max(1, (int)((fileSize + defaultChunkSize - 1) / defaultChunkSize)) : 0;
+            int preSavedChunks = 0;
+
+            if (!string.IsNullOrEmpty(inheritedFileName) && fileSize > 0)
+            {
+                var partial = CheckPartialFileProgress(normFolder, inheritedFileName, fileSize, defaultChunkSize);
+                if (partial.HasPartialFile)
+                {
+                    preSavedChunks = partial.SavedChunkCount;
+                    inheritedPartPath = partial.PartFilePath;
+                    inheritedSavedPath = partial.FinalFilePath;
+                }
+            }
+
+            var newItem = new P2PReceiverItem
+            {
+                TaskKey = taskKey,
+                ServerIp = serverIp.Trim(),
+                ServerPort = serverPort,
+                PeerId = peerId.Trim(),
+                PeerName = peerName.Trim(),
+                ChId = cleanChId,
+                MsgId = cleanMsgId,
+                DownloadFolder = normFolder,
+                FileName = inheritedFileName,
+                FileSize = fileSize,
+                CurrentChunkIndex = preSavedChunks,
+                TotalChunks = totalChunks,
+                SavedFilePath = inheritedSavedPath,
+                PartFilePath = inheritedPartPath,
+                Status = TransferStatus.Ready,
+                StartedTime = DateTime.Now,
+                ExpireTimeUtc = expireTimeUtc ?? DateTime.UtcNow.Add(ValidDuration)
+            };
+
+            _receiverMap[taskKey] = newItem;
+            registeredItem = newItem;
+
+            string fileDesc = !string.IsNullOrEmpty(newItem.FileName) ? $" 파일명:'{newItem.FileName}'," : "";
+            Log($"[수신 파일 등록 완료] 사번:{newItem.PeerId}({newItem.PeerName}), chID:'{newItem.ChId}', msgID:'{newItem.MsgId}',{fileDesc} 상태:Ready, 유효시간:{newItem.RemainingValidTimeText} (총 관리 목록:{_receiverMap.Count}개)");
+            RaiseProgress(newItem, defaultChunkSize, TransferStatus.Ready, "수신 파일 등록됨 (다운로드 시작 대기)", null);
+            return true;
+        }
+
+        /// <summary>
+        /// [2단계: 등록된 수신 파일 다운로드 시작]
+        /// RegisterReceiveFile()로 미리 등록해 둔 (chId, msgId) 파일의 P2P 다운로드를 백그라운드에서 시작합니다.
+        /// downloadFolder를 지정하면 시작 전 저장 폴더를 변경할 수 있습니다.
+        /// </summary>
+        public Task<P2PReceiverItem> StartDownloadAsync(string chId, string msgId, string downloadFolder = null)
+        {
+            if (string.IsNullOrWhiteSpace(chId)) chId = "DEFAULT_CH";
+            if (string.IsNullOrWhiteSpace(msgId))
+            {
+                RaiseError(P2PErrorCode.InvalidParameter, chId, msgId, null, null, "다운로드를 시작할 파일ID(msgID)가 비어 있습니다.");
+                return Task.FromResult<P2PReceiverItem>(null);
+            }
+
+            string taskKey = $"{chId.Trim()}_{msgId.Trim()}";
+            if (!_receiverMap.TryGetValue(taskKey, out var item))
+            {
+                string unregMsg = $"수신 목록에 등록되지 않은 파일(chID:'{chId.Trim()}', msgID:'{msgId.Trim()}')입니다. 먼저 RegisterReceiveFile()을 호출해 파일을 등록해주세요.";
+                RaiseError(P2PErrorCode.UnregisteredFileRequested, chId, msgId, null, null, unregMsg);
+                return Task.FromResult<P2PReceiverItem>(null);
+            }
+
+            if (!string.IsNullOrWhiteSpace(downloadFolder))
+            {
+                if (downloadFolder.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+                {
+                    RaiseError(P2PErrorCode.InvalidParameter, item.ChId, item.MsgId, item.PeerId, item.PeerName,
+                        $"다운로드 폴더 경로에 허용되지 않는 문자가 포함되어 있습니다: '{downloadFolder}'");
+                    return Task.FromResult<P2PReceiverItem>(null);
+                }
+                item.DownloadFolder = P2PFileWatchManager.NormalizePath(downloadFolder);
+            }
+
+            return StartRegisteredItemAsync(item);
+        }
+
+        /// <summary>
+        /// [편의 오버로드: 등록 + 즉시 다운로드 시작]
+        /// 아직 등록되지 않은 파일이면 RegisterReceiveFile()로 등록한 뒤 바로 다운로드를 시작합니다.
         /// </summary>
         public Task<P2PReceiverItem> StartDownloadAsync(string serverIp, int serverPort, string peerId, string peerName, string chId, string msgId, string downloadFolder)
         {
@@ -404,85 +612,113 @@ namespace P2PTransferLib
             if (string.IsNullOrWhiteSpace(downloadFolder))
                 downloadFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Downloads");
 
-            // 입력값 유효성 검증 (잘못된 값 입력 시 예외 대신 오류 메시지 출력 후 안전하게 반환)
             if (!ValidateConnectionParameters(serverIp, serverPort, peerId, peerName, chId, msgId, downloadFolder, out _))
             {
                 return Task.FromResult<P2PReceiverItem>(null);
             }
 
             string normFolder = P2PFileWatchManager.NormalizePath(downloadFolder);
-            // 동일한 (chId, msgId)에 대해 중복 스레드가 절대 2개 뜨지 않도록 taskKey를 chId_msgId로 일원화
             string taskKey = $"{chId.Trim()}_{msgId.Trim()}";
 
-            // 이미 리스트에 동일한 (chId, msgId) 아이템이 존재하는지 체크
             if (_receiverMap.TryGetValue(taskKey, out var existing))
             {
                 existing.RefreshStatus();
+                bool canUpdateTarget =
+                    existing.Status == TransferStatus.Ready ||
+                    existing.Status == TransferStatus.Disconnected ||
+                    existing.Status == TransferStatus.Error ||
+                    existing.Status == TransferStatus.Cancelled ||
+                    (existing.Status == TransferStatus.Completed && !existing.IsExpired);
 
-                // 1) 일시정지(Paused) 상태에서 '수신 시작'을 다시 누른 경우 -> 새 스레드를 띄우지 않고 기존 50% 스레드를 그대로 깨움!
-                if (existing.IsPaused || existing.Status == TransferStatus.Paused)
+                if (canUpdateTarget && !existing.IsExpired)
                 {
-                    if (existing.Stream != null && existing.Client != null && existing.Client.Connected)
-                    {
-                        existing.IsPaused = false;
-                        existing.Status = TransferStatus.Transferring;
-                        _ = SendControlAsync(existing, P2PCommand.Resume, existing.CurrentChunkIndex);
-                        Log($"[수신 재개] 사번:{peerId}({peerName}), chID:'{chId}', msgID:'{msgId}' 일시정지 해제 -> {existing.ProgressPercentage:0.0}% ({existing.CurrentChunkIndex}/{existing.TotalChunks} 패킷)부터 이어받기 재개");
-                        RaiseProgress(existing, 64 * 1024, TransferStatus.Transferring, "전송 재개됨", null);
-                        return Task.FromResult(existing);
-                    }
+                    existing.ServerIp = serverIp.Trim();
+                    existing.ServerPort = serverPort;
+                    existing.PeerId = peerId.Trim();
+                    existing.PeerName = peerName.Trim();
+                    existing.DownloadFolder = normFolder;
                 }
 
-                // 2) 현재 대기열/전송중/병합중인 경우 -> 중복 스레드 생성 차단
-                if (existing.Status == TransferStatus.WaitingQueue || existing.Status == TransferStatus.Transferring || existing.Status == TransferStatus.Merging)
+                return StartRegisteredItemAsync(existing);
+            }
+
+            var registered = RegisterReceiveFile(serverIp, serverPort, peerId, peerName, chId, msgId, normFolder);
+            if (registered == null)
+                return Task.FromResult<P2PReceiverItem>(null);
+
+            return StartRegisteredItemAsync(registered);
+        }
+
+        private Task<P2PReceiverItem> StartRegisteredItemAsync(P2PReceiverItem item)
+        {
+            item.RefreshStatus();
+
+            // 0) 현재 다운로드 중(Transferring/Merging)이거나 대기열인 경우 -> 유효시간 만료 여부와 무관하게 진행 유지 및 중복 차단
+            if (item.Status == TransferStatus.WaitingQueue || item.Status == TransferStatus.Transferring || item.Status == TransferStatus.Merging)
+            {
+                Log($"[중복 수신 무시] 이미 동일한 항목(chID:'{item.ChId}', msgID:'{item.MsgId}')이 현재 수신 진행 중입니다. ({item.ProgressPercentage:0.0}%)");
+                return Task.FromResult(item);
+            }
+
+            // 1) 유효시간 만료(Expired)된 항목은 신규 다운로드/이어받기 차단!
+            if (item.Status == TransferStatus.Expired || item.IsExpired)
+            {
+                item.Status = TransferStatus.Expired;
+                string expMsg = $"유효시간이 만료된 파일(chID:'{item.ChId}', msgID:'{item.MsgId}')은 다운로드 또는 이어받기를 할 수 없습니다.";
+                item.LastErrorCode = P2PErrorCode.FileExpired;
+                item.LastErrorMessage = expMsg;
+                RaiseError(P2PErrorCode.FileExpired, item.ChId, item.MsgId, item.PeerId, item.PeerName, expMsg);
+                RaiseProgress(item, 64 * 1024, TransferStatus.Expired, expMsg, null, P2PErrorCode.FileExpired);
+                return Task.FromResult(item);
+            }
+
+            // 2) 송신자가 일시정지(PausedBySender)한 상태 -> 수신자가 임의로 재개 불가
+            if (item.IsPausedBySender || item.Status == TransferStatus.PausedBySender)
+            {
+                Log($"[재개 대기] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' 는 송신자에 의해 일시정지된 상태입니다. 송신자가 전송을 재개할 때까지 기다려주세요.");
+                return Task.FromResult(item);
+            }
+
+            // 3) 수신자 본인이 일시정지(Paused)한 상태에서 '다운로드 시작'을 다시 누른 경우 -> 기존 스레드를 그대로 깨움
+            if (item.IsPaused || item.Status == TransferStatus.Paused)
+            {
+                if (item.Stream != null && item.Client != null && item.Client.Connected && !IsSocketDisconnected(item.Client))
                 {
-                    Log($"[중복 수신 무시] 이미 동일한 항목(chID:'{chId}', msgID:'{msgId}')이 현재 수신 진행 중입니다. ({existing.ProgressPercentage:0.0}%)");
-                    return Task.FromResult(existing);
+                    item.IsPaused = false;
+                    item.Status = TransferStatus.Transferring;
+                    _ = SendControlAsync(item, P2PCommand.Resume, item.CurrentChunkIndex);
+                    Log($"[수신 재개] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' 일시정지 해제 -> {item.ProgressPercentage:0.0}% ({item.CurrentChunkIndex}/{item.TotalChunks} 패킷)부터 이어받기 재개");
+                    RaiseProgress(item, 64 * 1024, TransferStatus.Transferring, "전송 재개됨", null);
+                    return Task.FromResult(item);
                 }
-
-                // 3) 만약 이전 세션이 오류/끊김/소켓닫힘 상태여서 새로 연결해야 하는 경우 -> 기존 스레드를 확실히 종료하여 좀비 스레드 방지!
-                try { existing.Cts?.Cancel(); } catch { }
-                try { existing.Client?.Close(); } catch { }
             }
 
-            // 새 Receiver 아이템 생성 후 관리 리스트(_receiverMap)에 등록
-            // (만약 이전에 받다 중단된 existing의 미완성 .part 파일이 있다면 (1)을 붙이지 않고 그 파일을 그대로 이어받도록 경로 승계)
-            string inheritedSavedPath = null;
-            string inheritedPartPath = null;
-            string inheritedFileName = null;
-            if (existing != null && existing.Status != TransferStatus.Completed && existing.Status != TransferStatus.Cancelled &&
-                !string.IsNullOrEmpty(existing.PartFilePath) && File.Exists(existing.PartFilePath))
+            // 4) 완료/취소 후 재다운로드인 경우 기존 완료 경로를 비워 (1) 자동 이름 변경이 동작하도록 처리
+            if (item.Status == TransferStatus.Completed || item.Status == TransferStatus.Cancelled)
             {
-                inheritedSavedPath = existing.SavedFilePath;
-                inheritedPartPath = existing.PartFilePath;
-                inheritedFileName = existing.FileName;
+                item.PartFilePath = null;
+                item.SavedFilePath = null;
+                item.CurrentChunkIndex = 0;
             }
 
-            var newItem = new P2PReceiverItem
-            {
-                TaskKey = taskKey,
-                ServerIp = serverIp.Trim(),
-                ServerPort = serverPort,
-                PeerId = peerId.Trim(),
-                PeerName = peerName.Trim(),
-                ChId = chId.Trim(),
-                MsgId = msgId.Trim(),
-                DownloadFolder = normFolder,
-                FileName = inheritedFileName,
-                SavedFilePath = inheritedSavedPath,
-                PartFilePath = inheritedPartPath,
-                Status = TransferStatus.WaitingQueue,
-                StartedTime = DateTime.Now,
-                ExpireTimeUtc = DateTime.UtcNow.AddMinutes(30),
-                Cts = new CancellationTokenSource()
-            };
+            // 이전 세션 정리 후 새 백그라운드 다운로드 세션 시작
+            try { item.Cts?.Cancel(); } catch { }
+            try { item.Client?.Close(); } catch { }
 
-            _receiverMap[taskKey] = newItem;
-            Log($"[수신 목록 등록] 사번:{newItem.PeerId}({newItem.PeerName}), chID:'{newItem.ChId}', msgID:'{newItem.MsgId}' (총 관리 목록:{_receiverMap.Count}개)");
+            item.IsCancelled = false;
+            item.IsPaused = false;
+            item.IsPausedBySender = false;
+            item.IsTerminatedByControl = false;
+            item.LastErrorCode = P2PErrorCode.None;
+            item.LastErrorMessage = null;
+            item.Status = TransferStatus.WaitingQueue;
+            item.Cts = new CancellationTokenSource();
+
+            Log($"[다운로드 시작 요청] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' -> 서버({item.ServerIp}:{item.ServerPort})");
 
             // 백그라운드 스레드에서 비동기 다운로드 시작 (UI 블로킹 없음)
-            _ = Task.Run(() => RunDownloadSessionAsync(newItem, newItem.DownloadFolder));
-            return Task.FromResult(newItem);
+            _ = Task.Run(() => RunDownloadSessionAsync(item, item.DownloadFolder));
+            return Task.FromResult(item);
         }
 
         private bool ValidateConnectionParameters(string serverIp, int serverPort, string peerId, string peerName, string chId, string msgId, string downloadFolder, out string errorMsg)
@@ -523,6 +759,7 @@ namespace P2PTransferLib
 
         /// <summary>
         /// 리스트에서 특정 채널ID(chId), 파일ID(msgId), 사번(peerId)의 다운로드를 일시정지(Pause)합니다.
+        /// (단, 이미 유효시간이 만료되어 진행 중인 다운로드는 일시정지가 차단됩니다.)
         /// </summary>
         public void PauseDownload(string chId = null, string msgId = null, string peerId = null)
         {
@@ -530,20 +767,42 @@ namespace P2PTransferLib
             {
                 if ((string.IsNullOrEmpty(chId) || item.ChId == chId) &&
                     (string.IsNullOrEmpty(msgId) || item.MsgId == msgId) &&
-                    (string.IsNullOrEmpty(peerId) || item.PeerId == peerId) &&
-                    item.Status == TransferStatus.Transferring)
+                    (string.IsNullOrEmpty(peerId) || item.PeerId == peerId))
                 {
-                    item.IsPaused = true;
-                    item.Status = TransferStatus.Paused;
-                    _ = SendControlAsync(item, P2PCommand.Pause, item.CurrentChunkIndex);
-                    Log($"[일시정지] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' (패킷 {item.CurrentChunkIndex}/{item.TotalChunks}, {item.ProgressPercentage:0.0}% 저장됨)");
-                    RaiseProgress(item, 64 * 1024, TransferStatus.Paused, "일시정지됨", null);
+                    if (item.Status == TransferStatus.PausedBySender || item.IsPausedBySender)
+                    {
+                        Log($"[일시정지 안내] chID:'{item.ChId}', msgID:'{item.MsgId}' 는 이미 송신자에 의해 일시정지된 상태입니다.");
+                        continue;
+                    }
+
+                    if (item.Status == TransferStatus.Transferring)
+                    {
+                        // 유효시간이 만료되어 진행 중인 다운로드는 일시정지 차단! (계속 진행만 허용)
+                        if (item.IsExpired)
+                        {
+                            string expMsg = $"유효시간이 만료된 파일('{item.FileName ?? item.MsgId}')은 일시정지할 수 없습니다. (진행 중인 다운로드는 완료까지 계속 진행됩니다)";
+                            RaiseError(P2PErrorCode.FileExpired, item.ChId, item.MsgId, item.PeerId, item.PeerName, expMsg);
+                            continue;
+                        }
+
+                        item.IsPaused = true;
+                        item.Status = TransferStatus.Paused;
+                        _ = SendControlAsync(item, P2PCommand.Pause, item.CurrentChunkIndex);
+                        Log($"[일시정지] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' (패킷 {item.CurrentChunkIndex}/{item.TotalChunks}, {item.ProgressPercentage:0.0}% 저장됨)");
+                        RaiseProgress(item, 64 * 1024, TransferStatus.Paused, "일시정지됨", null);
+                    }
+                    else if (item.Status == TransferStatus.Expired || item.IsExpired)
+                    {
+                        RaiseError(P2PErrorCode.FileExpired, item.ChId, item.MsgId, item.PeerId, item.PeerName,
+                            $"유효시간이 만료된 파일(chID:'{item.ChId}', msgID:'{item.MsgId}')은 일시정지할 수 없습니다.");
+                    }
                 }
             }
         }
 
         /// <summary>
         /// 리스트에서 일시정지된 다운로드를 재개(Resume)합니다.
+        /// (단, 유효시간이 만료되었거나 송신자에 의해 일시정지된 상태에서는 재개가 차단됩니다.)
         /// </summary>
         public void ResumeDownload(string chId = null, string msgId = null, string peerId = null)
         {
@@ -551,9 +810,57 @@ namespace P2PTransferLib
             {
                 if ((string.IsNullOrEmpty(chId) || item.ChId == chId) &&
                     (string.IsNullOrEmpty(msgId) || item.MsgId == msgId) &&
-                    (string.IsNullOrEmpty(peerId) || item.PeerId == peerId) &&
-                    item.IsPaused)
+                    (string.IsNullOrEmpty(peerId) || item.PeerId == peerId))
                 {
+                    if (item.IsPausedBySender || item.Status == TransferStatus.PausedBySender)
+                    {
+                        Log($"[재개 불가] chID:'{item.ChId}', msgID:'{item.MsgId}' 는 송신자에 의해 일시정지된 상태입니다. 송신자가 재개하면 자동으로 이어받기가 시작됩니다.");
+                        continue;
+                    }
+
+                    if (!item.IsPaused && item.Status != TransferStatus.Paused)
+                    {
+                        if (!string.IsNullOrEmpty(msgId) && (item.Status == TransferStatus.Expired || item.IsExpired))
+                        {
+                            string expMsg = $"유효시간이 만료된 파일('{item.FileName ?? item.MsgId}')은 이어받기(재개)를 할 수 없습니다.";
+                            item.Status = TransferStatus.Expired;
+                            item.LastErrorCode = P2PErrorCode.FileExpired;
+                            item.LastErrorMessage = expMsg;
+                            RaiseError(P2PErrorCode.FileExpired, item.ChId, item.MsgId, item.PeerId, item.PeerName, expMsg);
+                        }
+                        continue;
+                    }
+
+                    // 일시정지 중에 유효시간이 만료된 경우 이어받기(재개) 차단!
+                    if (item.IsExpired)
+                    {
+                        item.IsPaused = false;
+                        item.IsTerminatedByControl = true;
+                        item.Status = TransferStatus.Expired;
+                        string expMsg = $"유효시간이 만료되어 일시정지된 파일('{item.FileName ?? item.MsgId}')을 이어서 받을 수 없습니다.";
+                        item.LastErrorCode = P2PErrorCode.FileExpired;
+                        item.LastErrorMessage = expMsg;
+                        RaiseError(P2PErrorCode.FileExpired, item.ChId, item.MsgId, item.PeerId, item.PeerName, expMsg);
+                        RaiseProgress(item, 64 * 1024, TransferStatus.Expired, expMsg, null, P2PErrorCode.FileExpired);
+                        try { item.Cts?.Cancel(); } catch { }
+                        continue;
+                    }
+
+                    // 일시정지 중에 송신자 연결이 끊어졌는지 확인
+                    if (item.Client == null || !item.Client.Connected || IsSocketDisconnected(item.Client))
+                    {
+                        item.IsPaused = false;
+                        item.IsTerminatedByControl = true;
+                        item.Status = TransferStatus.Disconnected;
+                        string discMsg = $"송신자와의 연결이 끊어진 상태입니다. ({item.ProgressPercentage:0.0}% 보관됨 - '수신 시작'으로 재접속 이어받기 가능)";
+                        item.LastErrorCode = P2PErrorCode.NetworkDisconnected;
+                        item.LastErrorMessage = discMsg;
+                        RaiseError(P2PErrorCode.NetworkDisconnected, item.ChId, item.MsgId, item.PeerId, item.PeerName, discMsg);
+                        RaiseProgress(item, 64 * 1024, TransferStatus.Disconnected, discMsg, null, P2PErrorCode.NetworkDisconnected);
+                        try { item.Cts?.Cancel(); } catch { }
+                        continue;
+                    }
+
                     item.IsPaused = false;
                     item.Status = TransferStatus.Transferring;
                     _ = SendControlAsync(item, P2PCommand.Resume, item.CurrentChunkIndex);
@@ -573,18 +880,46 @@ namespace P2PTransferLib
                 if ((string.IsNullOrEmpty(chId) || item.ChId == chId) &&
                     (string.IsNullOrEmpty(msgId) || item.MsgId == msgId) &&
                     (string.IsNullOrEmpty(peerId) || item.PeerId == peerId) &&
-                    (item.Status == TransferStatus.WaitingQueue || item.Status == TransferStatus.Transferring || item.Status == TransferStatus.Paused))
+                    (item.Status == TransferStatus.Ready ||
+                     item.Status == TransferStatus.WaitingQueue ||
+                     item.Status == TransferStatus.Transferring ||
+                     item.Status == TransferStatus.Paused ||
+                     item.Status == TransferStatus.PausedBySender))
                 {
+                    bool wasReadyOnly = (item.Status == TransferStatus.Ready);
                     item.IsCancelled = true;
+                    item.IsPaused = false;
+                    item.IsPausedBySender = false;
                     item.Status = TransferStatus.Cancelled;
-                    try
+                    if (!wasReadyOnly)
                     {
-                        SendControlAsync(item, P2PCommand.Cancel, item.CurrentChunkIndex).Wait(100);
+                        try
+                        {
+                            SendControlAsync(item, P2PCommand.Cancel, item.CurrentChunkIndex).Wait(100);
+                        }
+                        catch { }
+                        try { item.Cts?.Cancel(); } catch { }
                     }
-                    catch { }
-                    try { item.Cts?.Cancel(); } catch { }
+                    else
+                    {
+                        RaiseProgress(item, 64 * 1024, TransferStatus.Cancelled, "취소됨", null);
+                    }
                     Log($"[수신 취소 요청] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' 취소 처리됨.");
                 }
+            }
+        }
+
+        private static bool IsSocketDisconnected(TcpClient client)
+        {
+            try
+            {
+                if (client == null || client.Client == null || !client.Connected)
+                    return true;
+                return client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0;
+            }
+            catch
+            {
+                return true;
             }
         }
 
@@ -622,6 +957,11 @@ namespace P2PTransferLib
             {
                 errorCode = P2PErrorCode.SourceFileNotFound;
                 userFriendlyMessage = rawServerError.Substring("FILE_MISSING:".Length);
+            }
+            else if (rawServerError.StartsWith("SERVER_STOPPED:"))
+            {
+                errorCode = P2PErrorCode.NetworkDisconnected;
+                userFriendlyMessage = rawServerError.Substring("SERVER_STOPPED:".Length);
             }
             else
             {
@@ -664,279 +1004,348 @@ namespace P2PTransferLib
                     NetworkStream stream = client.GetStream();
                     item.Stream = stream;
 
-                    // 1. Handshake 전송: peerID(사번), peerName(이름), chID(채널ID), msgID(파일ID) 전송
-                    var hsReq = new HandshakeRequest
+                    // 0. ECDH 일회용 키 교환 -> 이후 사용자 이름, 파일명, 64KB 파일 데이터 모두 자동 AES-256 + HMAC-128 암호화!
+                    using (var crypto = await P2PCryptoSession.CreateAsClientAsync(stream, ct).ConfigureAwait(false))
                     {
-                        PeerId = item.PeerId,
-                        PeerName = item.PeerName,
-                        ChId = item.ChId,
-                        MsgId = item.MsgId
-                    };
-                    await FrameStreamHelper.WriteControlFrameAsync(stream, P2PCommand.Handshake, 0, FrameStreamHelper.SerializeJson(hsReq), ct).ConfigureAwait(false);
+                        item.Crypto = crypto;
 
-                    // 2. 서버로부터 파일 메타데이터(HandshakeAck) 또는 Error(미등록 파일, 유효시간 만료, 원본파일 없음 등) 수신
-                    P2PFrame ackFrame = await FrameStreamHelper.ReadFrameAsync(stream, ct).ConfigureAwait(false);
-                    if (ackFrame == null)
-                        throw new IOException("서버로부터 초기 응답(HandshakeAck)을 받지 못하고 연결이 종료되었습니다.");
-
-                    if (ackFrame.Command == P2PCommand.Error)
-                    {
-                        ParseServerErrorAndNotify(ackFrame.GetPayloadText(), item.ChId, item.MsgId, item.PeerId, item.PeerName,
-                            out P2PErrorCode errCode, out string friendlyErrMsg);
-
-                        item.LastErrorCode = errCode;
-                        item.LastErrorMessage = friendlyErrMsg;
-                        item.Status = errCode == P2PErrorCode.FileExpired ? TransferStatus.Expired : TransferStatus.Error;
-                        if (errCode == P2PErrorCode.FileExpired) item.ExpireTimeUtc = DateTime.UtcNow.AddSeconds(-1);
-
-                        RaiseProgress(item, chunkSize, item.Status, friendlyErrMsg, null, errCode);
-                        return;
-                    }
-
-                    if (ackFrame.Command != P2PCommand.HandshakeAck)
-                    {
-                        string protoErr = $"예상치 못한 서버 프로토콜 응답({ackFrame.Command})입니다.";
-                        item.Status = TransferStatus.Error;
-                        RaiseError(P2PErrorCode.ProtocolError, item.ChId, item.MsgId, item.PeerId, item.PeerName, protoErr);
-                        RaiseProgress(item, chunkSize, TransferStatus.Error, protoErr, null, P2PErrorCode.ProtocolError);
-                        return;
-                    }
-
-                    var fileMeta = FrameStreamHelper.DeserializeJson<HandshakeResponse>(ackFrame.GetPayloadText());
-                    if (fileMeta == null) return;
-
-                    item.FileSize = fileMeta.FileSize;
-                    item.TotalChunks = fileMeta.TotalChunks;
-                    if (fileMeta.ExpireUtcTicks > 0)
-                    {
-                        item.ExpireTimeUtc = new DateTime(fileMeta.ExpireUtcTicks, DateTimeKind.Utc);
-                    }
-                    chunkSize = fileMeta.ChunkSize > 0 ? fileMeta.ChunkSize : 64 * 1024;
-
-                    // savePathOrFolder에 파일명까지 포함된 경로(예: C:\Downloads\test.bin)를 넘겼더라도
-                    // 파일 이름으로 폴더를 만들지 않고 상위 폴더(C:\Downloads)와 파일명(test.bin)으로 정확히 분리합니다.
-                    SplitDirectoryAndFileName(savePathOrFolder, fileMeta.FileName, out string targetDir, out string desiredFileName);
-
-                    try
-                    {
-                        if (!Directory.Exists(targetDir))
+                        // 1. Handshake 전송: peerID(사번), peerName(이름), chID(채널ID), msgID(파일ID) 전송 (자동 AES-256 암호화)
+                        var hsReq = new HandshakeRequest
                         {
-                            Directory.CreateDirectory(targetDir);
+                            PeerId = item.PeerId,
+                            PeerName = item.PeerName,
+                            ChId = item.ChId,
+                            MsgId = item.MsgId
+                        };
+                        await item.WriteLock.WaitAsync(ct).ConfigureAwait(false);
+                        try
+                        {
+                            await FrameStreamHelper.WriteControlFrameAsync(stream, crypto, P2PCommand.Handshake, 0, FrameStreamHelper.SerializeJson(hsReq), ct).ConfigureAwait(false);
                         }
-                    }
-                    catch (Exception dirEx)
-                    {
-                        string errMsg = $"저장 폴더('{targetDir}')를 생성하거나 접근할 수 없습니다: {dirEx.Message}";
-                        item.Status = TransferStatus.Error;
-                        item.LastErrorCode = P2PErrorCode.DiskAccessError;
-                        item.LastErrorMessage = errMsg;
-                        RaiseError(P2PErrorCode.DiskAccessError, item.ChId, item.MsgId, item.PeerId, item.PeerName, errMsg, dirEx);
-                        RaiseProgress(item, chunkSize, TransferStatus.Error, errMsg, null, P2PErrorCode.DiskAccessError);
-                        return;
-                    }
-
-                    // 만약 이전에 파일 이름으로 잘못 생성된 하위 폴더가 존재한다면 정리
-                    string accidentalDirPath = Path.Combine(targetDir, desiredFileName);
-                    if (Directory.Exists(accidentalDirPath))
-                    {
-                        try { Directory.Delete(accidentalDirPath, true); } catch { }
-                    }
-
-                    // 이전에 받다 중단된 세션에서 승계된 .part 파일이 있으면 새 이름((1))을 만들지 않고 그 파일을 그대로 이어받음
-                    string targetFileName;
-                    if (!string.IsNullOrEmpty(item.PartFilePath) && File.Exists(item.PartFilePath) && !string.IsNullOrEmpty(item.FileName))
-                    {
-                        targetFileName = item.FileName;
-                    }
-                    else
-                    {
-                        // 같은 이름의 완성된 파일이 이미 존재하면 "(1)", "(2)"...를 붙인 파일명 결정 (단, 이어받기용 .part가 있으면 해당 .part 유지)
-                        targetFileName = ResolveTargetFileName(targetDir, desiredFileName, item.TaskKey);
-                    }
-
-                    item.FileName = targetFileName;
-                    item.DownloadFolder = targetDir;
-
-                    // 하위 폴더 생성 없이 바로 "targetDir\파일이름.part"로 저장하다가 완료 시 "targetDir\파일이름"으로 변경
-                    string finalFilePath = Path.Combine(targetDir, targetFileName);
-                    partFilePath = finalFilePath + ".part";
-                    item.PartFilePath = partFilePath;
-                    item.SavedFilePath = finalFilePath;
-                    item.IsMissingNotified = false;
-
-                    // 기존에 받다가 중지된 파일(.part)이 있는지 및 몇 퍼센트 받았었는지 확인
-                    var partialInfo = CheckPartialFileProgress(targetDir, targetFileName, item.FileSize, chunkSize);
-                    int startChunk = partialInfo.HasPartialFile ? partialInfo.SavedChunkCount : 0;
-                    item.CurrentChunkIndex = startChunk;
-
-                    if (partialInfo.HasPartialFile && startChunk > 0)
-                    {
-                        Log($"[이어받기 감지] '{targetFileName}' 기존에 받다 중지된 파일이 있습니다! (기존 수신률: {partialInfo.SavedPercentage:0.0}%, {startChunk}/{item.TotalChunks} 패킷 완료 -> {startChunk + 1}번째 패킷부터 이어받기)");
-                    }
-                    else
-                    {
-                        string renameNote = !string.Equals(targetFileName, desiredFileName, StringComparison.OrdinalIgnoreCase)
-                            ? $" (동일 파일 존재로 이름 변경: '{desiredFileName}' -> '{targetFileName}')"
-                            : "";
-                        Log($"[파일 확인] chID:'{item.ChId}', msgID:'{item.MsgId}' -> 저장경로:'{finalFilePath}'{renameNote}, 크기:{P2PSenderNode.FormatBytes(item.FileSize)}, 총 {item.TotalChunks}패킷 (유효시간:{item.RemainingValidTimeText})");
-                    }
-
-                    // 3. 대기열(WaitQueue) 또는 시작 승인(QueueReady) 수신 대기
-                    while (true)
-                    {
-                        P2PFrame qFrame = await FrameStreamHelper.ReadFrameAsync(stream, ct).ConfigureAwait(false);
-                        if (qFrame == null)
-                            throw new IOException("대기열 대기 중 송신자 서버와의 연결이 끊어졌습니다.");
-
-                        if (qFrame.Command == P2PCommand.WaitQueue)
+                        finally
                         {
-                            item.Status = TransferStatus.WaitingQueue;
-                            Log($"[수신 대기중] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) - 서버 동시 전송 제한 대기열 대기 중...");
-                            RaiseProgress(item, chunkSize, TransferStatus.WaitingQueue, "동시 전송 제한 대기 중", null);
-                            continue;
+                            item.WriteLock.Release();
                         }
-                        else if (qFrame.Command == P2PCommand.QueueReady)
+
+                        // 2. 서버로부터 파일 메타데이터(HandshakeAck) 또는 Error 수신 (자동 복호화 + HMAC 검증)
+                        P2PFrame ackFrame = await FrameStreamHelper.ReadFrameAsync(stream, crypto, ct).ConfigureAwait(false);
+                        if (ackFrame == null)
+                            throw new IOException("서버로부터 초기 응답(HandshakeAck)을 받지 못하고 연결이 종료되었습니다.");
+
+                        if (ackFrame.Command == P2PCommand.Cancel)
                         {
-                            item.Status = TransferStatus.Transferring;
-                            Log($"[수신 시작] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) 패킷 요청을 시작합니다. (시작 진행률:{item.ProgressPercentage:0.0}%)");
-                            RaiseProgress(item, chunkSize, TransferStatus.Transferring, $"수신 시작 ({startChunk}/{item.TotalChunks})", null);
-                            break;
-                        }
-                        else if (qFrame.Command == P2PCommand.Cancel)
-                        {
+                            string cancelText = string.IsNullOrWhiteSpace(ackFrame.GetPayloadText())
+                                ? "송신자에 의해 전송이 취소된 파일입니다."
+                                : ackFrame.GetPayloadText();
                             item.IsCancelled = true;
-                            throw new OperationCanceledException("송신자 서버에 의해 전송이 취소되었습니다.");
-                        }
-                        else if (qFrame.Command == P2PCommand.Error)
-                        {
-                            ParseServerErrorAndNotify(qFrame.GetPayloadText(), item.ChId, item.MsgId, item.PeerId, item.PeerName, out P2PErrorCode ec, out string em);
-                            item.Status = TransferStatus.Error;
-                            RaiseProgress(item, chunkSize, TransferStatus.Error, em, null, ec);
+                            item.Status = TransferStatus.Cancelled;
+                            Log($"[송신 취소 응답] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' - {cancelText}");
+                            RaiseProgress(item, chunkSize, TransferStatus.Cancelled, cancelText, null);
                             return;
                         }
-                    }
 
-                    // 4. 한 패킷씩 번호(RequestChunk)를 요청하고 DataChunk를 수신하여 복호화 및 SHA-256 검증
-                    using (var partFs = new FileStream(partFilePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
-                    {
-                        long resumeOffset = Math.Min(item.FileSize, (long)startChunk * chunkSize);
-                        partFs.SetLength(resumeOffset);
-                        partFs.Seek(resumeOffset, SeekOrigin.Begin);
-
-                        for (int chunkIdx = startChunk; chunkIdx < item.TotalChunks; chunkIdx++)
+                        if (ackFrame.Command == P2PCommand.Error)
                         {
-                            ct.ThrowIfCancellationRequested();
+                            ParseServerErrorAndNotify(ackFrame.GetPayloadText(), item.ChId, item.MsgId, item.PeerId, item.PeerName,
+                                out P2PErrorCode errCode, out string friendlyErrMsg);
 
-                            if (item.IsPaused)
+                            item.LastErrorCode = errCode;
+                            item.LastErrorMessage = friendlyErrMsg;
+                            item.Status = errCode == P2PErrorCode.FileExpired ? TransferStatus.Expired : TransferStatus.Error;
+                            if (errCode == P2PErrorCode.FileExpired) item.ExpireTimeUtc = DateTime.UtcNow.AddSeconds(-1);
+
+                            RaiseProgress(item, chunkSize, item.Status, friendlyErrMsg, null, errCode);
+                            return;
+                        }
+
+                        if (ackFrame.Command != P2PCommand.HandshakeAck)
+                        {
+                            string protoErr = $"예상치 못한 서버 프로토콜 응답({ackFrame.Command})입니다.";
+                            item.Status = TransferStatus.Error;
+                            RaiseError(P2PErrorCode.ProtocolError, item.ChId, item.MsgId, item.PeerId, item.PeerName, protoErr);
+                            RaiseProgress(item, chunkSize, TransferStatus.Error, protoErr, null, P2PErrorCode.ProtocolError);
+                            return;
+                        }
+
+                        var fileMeta = FrameStreamHelper.DeserializeJson<HandshakeResponse>(ackFrame.GetPayloadText());
+                        if (fileMeta == null) return;
+
+                        item.FileSize = fileMeta.FileSize;
+                        item.TotalChunks = fileMeta.TotalChunks;
+                        if (fileMeta.ExpireUtcTicks > 0)
+                        {
+                            item.ExpireTimeUtc = new DateTime(fileMeta.ExpireUtcTicks, DateTimeKind.Utc);
+                        }
+                        if (fileMeta.IsPausedBySender)
+                        {
+                            item.IsPausedBySender = true;
+                            item.Status = TransferStatus.PausedBySender;
+                        }
+                        chunkSize = fileMeta.ChunkSize > 0 ? fileMeta.ChunkSize : 64 * 1024;
+
+                        // savePathOrFolder에서 상위 폴더와 파일명 분리
+                        SplitDirectoryAndFileName(savePathOrFolder, fileMeta.FileName, out string targetDir, out string desiredFileName);
+
+                        try
+                        {
+                            if (!Directory.Exists(targetDir))
                             {
-                                item.Status = TransferStatus.Paused;
-                                while (item.IsPaused && !ct.IsCancellationRequested && !item.IsCancelled)
-                                {
-                                    await Task.Delay(100, ct).ConfigureAwait(false);
-                                }
-                                if (!item.IsPaused && !item.IsCancelled && !ct.IsCancellationRequested)
-                                {
-                                    item.Status = TransferStatus.Transferring;
-                                }
-                            }
-
-                            if (item.IsCancelled)
-                                throw new OperationCanceledException();
-
-                            item.CurrentChunkIndex = chunkIdx;
-
-                            // 4-1. 송신자에게 chunkIdx번 패킷 요청
-                            await SendControlAsync(item, P2PCommand.RequestChunk, chunkIdx).ConfigureAwait(false);
-
-                            // 4-2. 송신자로부터 DataChunk (또는 제어 명령) 수신
-                            P2PFrame dataFrame = null;
-                            while (true)
-                            {
-                                dataFrame = await FrameStreamHelper.ReadFrameAsync(stream, ct).ConfigureAwait(false);
-                                if (dataFrame == null)
-                                    throw new IOException("패킷 수신 도중 송신자 서버와의 네트워크 연결이 끊어졌습니다.");
-
-                                if (dataFrame.Command == P2PCommand.DataChunk)
-                                {
-                                    break;
-                                }
-                                else if (dataFrame.Command == P2PCommand.Cancel)
-                                {
-                                    item.IsCancelled = true;
-                                    throw new OperationCanceledException("송신자가 전송을 취소했습니다.");
-                                }
-                                else if (dataFrame.Command == P2PCommand.Error)
-                                {
-                                    throw new IOException("서버 오류 응답: " + dataFrame.GetPayloadText());
-                                }
-                            }
-
-                            byte[] encrypted = dataFrame.Payload ?? new byte[0];
-
-                            // 복호화 및 SHA-256 무결성 검증
-                            byte[] decrypted = ChunkSecurityHelper.TransformChunk(encrypted, encrypted.Length, dataFrame.ChunkIndex);
-                            byte[] actualSha256 = ChunkSecurityHelper.ComputeSha256(decrypted, 0, decrypted.Length);
-                            if (!ChunkSecurityHelper.VerifyHash(dataFrame.Hash, actualSha256))
-                            {
-                                string hashErr = $"패킷 #{dataFrame.ChunkIndex} 데이터 무결성(SHA-256) 검증에 실패했습니다! 네트워크 데이터 손상이 의심됩니다.";
-                                RaiseError(P2PErrorCode.IntegrityCheckFailed, item.ChId, item.MsgId, item.PeerId, item.PeerName, hashErr);
-                                throw new InvalidDataException(hashErr);
-                            }
-
-                            if (decrypted.Length > 0)
-                            {
-                                await partFs.WriteAsync(decrypted, 0, decrypted.Length, ct).ConfigureAwait(false);
-                            }
-                            await partFs.FlushAsync(ct).ConfigureAwait(false);
-
-                            int doneCount = chunkIdx + 1;
-                            item.CurrentChunkIndex = doneCount;
-
-                            // 패킷을 기다리는 도중에 일시정지(IsPaused)가 눌렸다면 Transferring으로 덮어쓰지 않고 Paused 상태를 유지!
-                            if (item.IsPaused)
-                            {
-                                item.Status = TransferStatus.Paused;
-                                continue;
-                            }
-
-                            item.Status = TransferStatus.Transferring;
-
-                            // 0.5초(500ms, ProgressIntervalMs) 간격 또는 첫 패킷 / 마지막 패킷일 때만 이벤트 및 로그 업데이트
-                            long nowTicks = DateTime.UtcNow.Ticks;
-                            double elapsedMs = (nowTicks - item.LastProgressTick) / (double)TimeSpan.TicksPerMillisecond;
-                            bool shouldNotify = (doneCount == 1) || (doneCount == item.TotalChunks) || (elapsedMs >= ProgressIntervalMs);
-
-                            if (shouldNotify)
-                            {
-                                item.LastProgressTick = nowTicks;
-                                string resumeNote = startChunk > 0 ? $" [이어받기:{startChunk}번~]" : "";
-                                Log($"[패킷 수신] <- 사번:{item.PeerId}({item.PeerName}) | chID:{item.ChId} | msgID:{item.MsgId} ({item.FileName}) | 패킷 {doneCount}/{item.TotalChunks} ({item.ProgressPercentage:0.0}%){resumeNote}");
-                                RaiseProgress(item, chunkSize, TransferStatus.Transferring, $"수신 중 ({doneCount}/{item.TotalChunks})", null);
+                                Directory.CreateDirectory(targetDir);
                             }
                         }
+                        catch (Exception dirEx)
+                        {
+                            string errMsg = $"저장 폴더('{targetDir}')를 생성하거나 접근할 수 없습니다: {dirEx.Message}";
+                            item.Status = TransferStatus.Error;
+                            item.LastErrorCode = P2PErrorCode.DiskAccessError;
+                            item.LastErrorMessage = errMsg;
+                            RaiseError(P2PErrorCode.DiskAccessError, item.ChId, item.MsgId, item.PeerId, item.PeerName, errMsg, dirEx);
+                            RaiseProgress(item, chunkSize, TransferStatus.Error, errMsg, null, P2PErrorCode.DiskAccessError);
+                            return;
+                        }
+
+                        string accidentalDirPath = Path.Combine(targetDir, desiredFileName);
+                        if (Directory.Exists(accidentalDirPath))
+                        {
+                            try { Directory.Delete(accidentalDirPath, true); } catch { }
+                        }
+
+                        string targetFileName;
+                        if (!string.IsNullOrEmpty(item.PartFilePath) && File.Exists(item.PartFilePath) && !string.IsNullOrEmpty(item.FileName))
+                        {
+                            targetFileName = item.FileName;
+                        }
+                        else
+                        {
+                            targetFileName = ResolveTargetFileName(targetDir, desiredFileName, item.TaskKey);
+                        }
+
+                        item.FileName = targetFileName;
+                        item.DownloadFolder = targetDir;
+
+                        string finalFilePath = Path.Combine(targetDir, targetFileName);
+                        partFilePath = finalFilePath + ".part";
+                        item.PartFilePath = partFilePath;
+                        item.SavedFilePath = finalFilePath;
+                        item.IsMissingNotified = false;
+
+                        var partialInfo = CheckPartialFileProgress(targetDir, targetFileName, item.FileSize, chunkSize);
+                        int startChunk = partialInfo.HasPartialFile ? partialInfo.SavedChunkCount : 0;
+                        item.CurrentChunkIndex = startChunk;
+
+                        if (partialInfo.HasPartialFile && startChunk > 0)
+                        {
+                            Log($"[이어받기 감지] '{targetFileName}' 기존에 받다 중지된 파일이 있습니다! (기존 수신률: {partialInfo.SavedPercentage:0.0}%, {startChunk}/{item.TotalChunks} 패킷 완료 -> {startChunk + 1}번째 패킷부터 이어받기)");
+                        }
+                        else
+                        {
+                            string renameNote = !string.Equals(targetFileName, desiredFileName, StringComparison.OrdinalIgnoreCase)
+                                ? $" (동일 파일 존재로 이름 변경: '{desiredFileName}' -> '{targetFileName}')"
+                                : "";
+                            Log($"[파일 확인 (ECDH+AES256)] chID:'{item.ChId}', msgID:'{item.MsgId}' -> 저장경로:'{finalFilePath}'{renameNote}, 크기:{P2PSenderNode.FormatBytes(item.FileSize)}, 총 {item.TotalChunks}패킷 (유효시간:{item.RemainingValidTimeText})");
+                        }
+
+                        // 3. 대기열(WaitQueue) 또는 시작 승인(QueueReady) 수신 대기
+                        while (true)
+                        {
+                            P2PFrame qFrame = await FrameStreamHelper.ReadFrameAsync(stream, crypto, ct).ConfigureAwait(false);
+                            if (qFrame == null)
+                                throw new IOException("대기열 대기 중 송신자 서버와의 연결이 끊어졌습니다.");
+
+                            if (qFrame.Command == P2PCommand.WaitQueue)
+                            {
+                                item.Status = TransferStatus.WaitingQueue;
+                                Log($"[수신 대기중] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) - 서버 동시 전송 제한 대기열 대기 중...");
+                                RaiseProgress(item, chunkSize, TransferStatus.WaitingQueue, "동시 전송 제한 대기 중", null);
+                                continue;
+                            }
+                            else if (qFrame.Command == P2PCommand.QueueReady)
+                            {
+                                item.Status = item.IsPausedBySender ? TransferStatus.PausedBySender : TransferStatus.Transferring;
+                                Log($"[수신 시작] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) 스트리밍 수신을 시작합니다. (시작 진행률:{item.ProgressPercentage:0.0}%)");
+                                RaiseProgress(item, chunkSize, item.Status, item.IsPausedBySender ? "송신자에 의해 일시정지됨" : $"수신 시작 ({startChunk}/{item.TotalChunks})", null);
+                                break;
+                            }
+                            else if (qFrame.Command == P2PCommand.Pause)
+                            {
+                                item.IsPausedBySender = true;
+                                item.Status = TransferStatus.PausedBySender;
+                                Log($"[송신자 일시정지] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) - 송신자가 전송을 일시정지했습니다.");
+                                RaiseProgress(item, chunkSize, TransferStatus.PausedBySender, "송신자에 의해 일시정지됨", null);
+                                continue;
+                            }
+                            else if (qFrame.Command == P2PCommand.Resume)
+                            {
+                                item.IsPausedBySender = false;
+                                item.Status = TransferStatus.WaitingQueue;
+                                Log($"[송신자 전송 재개] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) - 송신자가 일시정지를 해제했습니다.");
+                                RaiseProgress(item, chunkSize, TransferStatus.WaitingQueue, "송신자 일시정지 해제 (대기열 확인 중)", null);
+                                continue;
+                            }
+                            else if (qFrame.Command == P2PCommand.Cancel)
+                            {
+                                item.IsCancelled = true;
+                                throw new OperationCanceledException("송신자 서버에 의해 전송이 취소되었습니다.");
+                            }
+                            else if (qFrame.Command == P2PCommand.Error)
+                            {
+                                ParseServerErrorAndNotify(qFrame.GetPayloadText(), item.ChId, item.MsgId, item.PeerId, item.PeerName, out P2PErrorCode ec, out string em);
+                                item.LastErrorCode = ec;
+                                item.LastErrorMessage = em;
+                                item.Status = ec == P2PErrorCode.NetworkDisconnected
+                                    ? TransferStatus.Disconnected
+                                    : (ec == P2PErrorCode.FileExpired ? TransferStatus.Expired : TransferStatus.Error);
+                                if (ec == P2PErrorCode.FileExpired) item.ExpireTimeUtc = DateTime.UtcNow.AddSeconds(-1);
+                                RaiseProgress(item, chunkSize, item.Status, em, null, ec);
+                                return;
+                            }
+                        }
+
+                        // 4. 시작 패킷 번호(startChunk)를 최초 1회만 요청하고, 이후에는 수신 전용 루프에서 연속 스트리밍 수신!
+                        client.ReceiveBufferSize = 256 * 1024;
+                        if (startChunk < item.TotalChunks)
+                        {
+                            await SendControlAsync(item, P2PCommand.RequestChunk, startChunk).ConfigureAwait(false);
+                        }
+
+                        using (var partFs = new FileStream(partFilePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite, 64 * 1024, useAsync: true))
+                        {
+                            long resumeOffset = Math.Min(item.FileSize, (long)startChunk * chunkSize);
+                            partFs.SetLength(resumeOffset);
+                            partFs.Seek(resumeOffset, SeekOrigin.Begin);
+
+                            for (int chunkIdx = startChunk; chunkIdx < item.TotalChunks; chunkIdx++)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                if (item.IsCancelled)
+                                    throw new OperationCanceledException();
+
+                                // 송신자로부터 연속 스트리밍되는 DataChunk 및 제어 명령(송신자 일시정지/재개/취소/오류)을 즉시 수신
+                                // (일시정지 상태에서도 ReadFrameAsync가 살아 있으므로 송신자 일시정지, 서버 중지, 연결 끊김을 지연 없이 즉시 감지!)
+                                P2PFrame dataFrame = null;
+                                while (true)
+                                {
+                                    dataFrame = await FrameStreamHelper.ReadFrameAsync(stream, crypto, ct).ConfigureAwait(false);
+                                    if (dataFrame == null)
+                                        throw new IOException("송신자 서버와의 네트워크 연결이 끊어졌습니다.");
+
+                                    if (dataFrame.Command == P2PCommand.DataChunk)
+                                    {
+                                        break;
+                                    }
+                                    else if (dataFrame.Command == P2PCommand.Pause)
+                                    {
+                                        item.IsPausedBySender = true;
+                                        item.Status = TransferStatus.PausedBySender;
+                                        await partFs.FlushAsync(ct).ConfigureAwait(false);
+                                        Log($"[송신자 일시정지] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) - 송신자에 의해 일시정지됨 (패킷 {item.CurrentChunkIndex}/{item.TotalChunks}, {item.ProgressPercentage:0.0}%)");
+                                        RaiseProgress(item, chunkSize, TransferStatus.PausedBySender, "송신자에 의해 일시정지됨", null);
+                                        continue;
+                                    }
+                                    else if (dataFrame.Command == P2PCommand.Resume)
+                                    {
+                                        item.IsPausedBySender = false;
+                                        TransferStatus nextStatus = item.IsPaused ? TransferStatus.Paused : TransferStatus.Transferring;
+                                        string nextMsg = item.IsPaused ? "송신자 일시정지 해제 (수신자 일시정지 유지 중)" : "송신자가 전송을 재개함";
+                                        item.Status = nextStatus;
+                                        Log($"[송신자 전송 재개] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' ({item.FileName}) - {nextMsg}");
+                                        RaiseProgress(item, chunkSize, nextStatus, nextMsg, null);
+                                        continue;
+                                    }
+                                    else if (dataFrame.Command == P2PCommand.Cancel)
+                                    {
+                                        item.IsCancelled = true;
+                                        throw new OperationCanceledException("송신자가 전송을 취소했습니다.");
+                                    }
+                                    else if (dataFrame.Command == P2PCommand.Error)
+                                    {
+                                        try { await partFs.FlushAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                                        ParseServerErrorAndNotify(dataFrame.GetPayloadText(), item.ChId, item.MsgId, item.PeerId, item.PeerName, out P2PErrorCode ec, out string em);
+
+                                        item.LastErrorCode = ec;
+                                        item.LastErrorMessage = em;
+                                        item.Status = ec == P2PErrorCode.NetworkDisconnected
+                                            ? TransferStatus.Disconnected
+                                            : (ec == P2PErrorCode.FileExpired ? TransferStatus.Expired : TransferStatus.Error);
+                                        if (ec == P2PErrorCode.FileExpired) item.ExpireTimeUtc = DateTime.UtcNow.AddSeconds(-1);
+
+                                        string detailMsg = ec == P2PErrorCode.NetworkDisconnected
+                                            ? $"{em} (현재까지 받은 진행률: {item.ProgressPercentage:0.0}%, {item.CurrentChunkIndex}/{item.TotalChunks} 패킷 보관됨 - 재접속 시 이어받기 가능)"
+                                            : em;
+                                        item.LastErrorMessage = detailMsg;
+                                        RaiseProgress(item, chunkSize, item.Status, detailMsg, null, ec);
+                                        return;
+                                    }
+                                }
+
+                                // 스트리밍 순서 무결성 확인
+                                if (dataFrame.ChunkIndex != chunkIdx)
+                                {
+                                    string orderErr = $"패킷 순서 불일치 감지 (기대:#{chunkIdx}, 수신:#{dataFrame.ChunkIndex})";
+                                    RaiseError(P2PErrorCode.ProtocolError, item.ChId, item.MsgId, item.PeerId, item.PeerName, orderErr);
+                                    throw new InvalidDataException(orderErr);
+                                }
+
+                                byte[] chunkData = dataFrame.Payload;
+                                if (chunkData != null && chunkData.Length > 0)
+                                {
+                                    await partFs.WriteAsync(chunkData, 0, chunkData.Length, ct).ConfigureAwait(false);
+                                }
+
+                                int doneCount = chunkIdx + 1;
+                                item.CurrentChunkIndex = doneCount;
+
+                                // 일시정지 직전에 TCP 버퍼에 남아있던 잔여 패킷을 기록한 경우에도 일시정지 상태를 유지함
+                                if (item.IsPaused || item.IsPausedBySender)
+                                {
+                                    await partFs.FlushAsync(ct).ConfigureAwait(false);
+                                    item.Status = item.IsPausedBySender ? TransferStatus.PausedBySender : TransferStatus.Paused;
+                                    continue;
+                                }
+
+                                item.Status = TransferStatus.Transferring;
+
+                                // 0.5초(500ms, ProgressIntervalMs) 간격 또는 세션 첫 패킷 / 마지막 패킷일 때만 이벤트 및 로그 업데이트
+                                long nowTicks = DateTime.UtcNow.Ticks;
+                                double elapsedMs = (nowTicks - item.LastProgressTick) / (double)TimeSpan.TicksPerMillisecond;
+                                bool shouldNotify = (chunkIdx == startChunk) || (doneCount == item.TotalChunks) || (elapsedMs >= ProgressIntervalMs);
+
+                                if (shouldNotify)
+                                {
+                                    item.LastProgressTick = nowTicks;
+                                    await partFs.FlushAsync(ct).ConfigureAwait(false);
+
+                                    string resumeNote = startChunk > 0 ? $" [이어받기:{startChunk}번~]" : "";
+                                    Log($"[패킷 수신] <- 사번:{item.PeerId}({item.PeerName}) | chID:{item.ChId} | msgID:{item.MsgId} ({item.FileName}) | 패킷 {doneCount}/{item.TotalChunks} ({item.ProgressPercentage:0.0}%){resumeNote}");
+                                    RaiseProgress(item, chunkSize, TransferStatus.Transferring, $"수신 중 ({doneCount}/{item.TotalChunks})", null);
+                                }
+                            }
+
+                            await partFs.FlushAsync(ct).ConfigureAwait(false);
+                        }
+
+                        // 5. 파일 병합(Merge) 완료: ".part" -> 최종 파일명
+                        item.Status = TransferStatus.Merging;
+                        RaiseProgress(item, chunkSize, TransferStatus.Merging, "파일 병합 중...", null);
+
+                        if (File.Exists(finalFilePath))
+                        {
+                            string uniqueName = GetUniqueAvailableFileName(targetDir, desiredFileName);
+                            finalFilePath = Path.Combine(targetDir, uniqueName);
+                            item.FileName = uniqueName;
+                        }
+
+                        File.Move(partFilePath, finalFilePath);
+
+                        item.SavedFilePath = finalFilePath;
+                        item.Status = TransferStatus.Completed;
+
+                        // 송신자에게 완료(FileCompleted) 통보
+                        await SendControlAsync(item, P2PCommand.FileCompleted, item.TotalChunks).ConfigureAwait(false);
+
+                        Log($"[수신 완료] 사번:{item.PeerId}({item.PeerName}) | chID:'{item.ChId}' | msgID:'{item.MsgId}' -> 저장 완료: {finalFilePath}");
+                        RaiseProgress(item, chunkSize, TransferStatus.Completed, "수신 완료", finalFilePath);
                     }
-
-                    // 5. 파일 병합(Merge) 완료: ".part" -> 최종 파일명(이미 같은 이름이 생겼다면 (1), (2) 추가 확인)으로 변경
-                    item.Status = TransferStatus.Merging;
-                    RaiseProgress(item, chunkSize, TransferStatus.Merging, "파일 병합 중...", null);
-
-                    if (File.Exists(finalFilePath))
-                    {
-                        string uniqueName = GetUniqueAvailableFileName(targetDir, desiredFileName);
-                        finalFilePath = Path.Combine(targetDir, uniqueName);
-                        item.FileName = uniqueName;
-                    }
-
-                    File.Move(partFilePath, finalFilePath);
-
-                    item.SavedFilePath = finalFilePath;
-                    item.Status = TransferStatus.Completed;
-
-                    // 송신자에게 완료(FileCompleted) 통보
-                    await SendControlAsync(item, P2PCommand.FileCompleted, item.TotalChunks).ConfigureAwait(false);
-
-                    Log($"[수신 완료] 사번:{item.PeerId}({item.PeerName}) | chID:'{item.ChId}' | msgID:'{item.MsgId}' -> 저장 완료: {finalFilePath}");
-                    RaiseProgress(item, chunkSize, TransferStatus.Completed, "수신 완료", finalFilePath);
                 }
                 catch (OperationCanceledException)
                 {
@@ -947,14 +1356,21 @@ namespace P2PTransferLib
                         Log($"[취소 완료] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' 임시 파일(.part) 삭제됨.");
                         RaiseProgress(item, chunkSize, TransferStatus.Cancelled, "취소됨", null);
                     }
+                    else if (item.IsTerminatedByControl)
+                    {
+                        item.CurrentChunkIndex = GetSavedChunkIndexFromPartFile(partFilePath, chunkSize, item.FileSize, item.TotalChunks);
+                    }
                     else
                     {
                         int saved = GetSavedChunkIndexFromPartFile(partFilePath, chunkSize, item.FileSize, item.TotalChunks);
                         item.CurrentChunkIndex = saved;
-                        item.Status = TransferStatus.Error;
-                        string cancelMsg = $"연결이 중단되었습니다. (현재까지 받은 진행률: {item.ProgressPercentage:0.0}%, {saved}/{item.TotalChunks} 패킷 보관됨 - 다시 수신을 누르면 이어받기됩니다)";
+                        item.Status = TransferStatus.Disconnected;
+                        string resumeHint = item.IsExpired ? "유효시간 만료로 이어받기 불가" : "다시 수신을 누르면 이어받기됩니다";
+                        string cancelMsg = $"송신자와의 연결이 중단되었습니다. (현재까지 받은 진행률: {item.ProgressPercentage:0.0}%, {saved}/{item.TotalChunks} 패킷 보관됨 - {resumeHint})";
+                        item.LastErrorCode = P2PErrorCode.NetworkDisconnected;
+                        item.LastErrorMessage = cancelMsg;
                         RaiseError(P2PErrorCode.NetworkDisconnected, item.ChId, item.MsgId, item.PeerId, item.PeerName, cancelMsg);
-                        RaiseProgress(item, chunkSize, TransferStatus.Error, cancelMsg, null, P2PErrorCode.NetworkDisconnected);
+                        RaiseProgress(item, chunkSize, TransferStatus.Disconnected, cancelMsg, null, P2PErrorCode.NetworkDisconnected);
                     }
                 }
                 catch (Exception ex)
@@ -966,34 +1382,59 @@ namespace P2PTransferLib
                         Log($"[취소 완료] 사번:{item.PeerId}({item.PeerName}), chID:'{item.ChId}', msgID:'{item.MsgId}' 임시 파일(.part) 삭제됨.");
                         RaiseProgress(item, chunkSize, TransferStatus.Cancelled, "취소됨", null);
                     }
+                    else if (item.IsTerminatedByControl)
+                    {
+                        item.CurrentChunkIndex = GetSavedChunkIndexFromPartFile(partFilePath, chunkSize, item.FileSize, item.TotalChunks);
+                    }
                     else
                     {
                         int saved = GetSavedChunkIndexFromPartFile(partFilePath, chunkSize, item.FileSize, item.TotalChunks);
                         item.CurrentChunkIndex = saved;
-                        item.Status = TransferStatus.Error;
-                        P2PErrorCode errCode = ex is InvalidDataException ? P2PErrorCode.IntegrityCheckFailed : P2PErrorCode.NetworkDisconnected;
-                        string errMsg = $"수신 중 오류 발생: {ex.Message} (현재까지 받은 진행률: {item.ProgressPercentage:0.0}%, {saved}/{item.TotalChunks} 패킷 보관됨 - 다시 수신을 누르면 이어받기됩니다)";
+
+                        bool isIntegrity = ex is InvalidDataException;
+                        bool isDisk = ex is UnauthorizedAccessException;
+                        bool isDisconnect = !isIntegrity && !isDisk && (ex is IOException || ex is SocketException || ex.InnerException is SocketException);
+
+                        TransferStatus errStatus = isDisconnect ? TransferStatus.Disconnected : TransferStatus.Error;
+                        P2PErrorCode errCode = isIntegrity
+                            ? P2PErrorCode.IntegrityCheckFailed
+                            : (isDisk ? P2PErrorCode.DiskAccessError : (isDisconnect ? P2PErrorCode.NetworkDisconnected : P2PErrorCode.ProtocolError));
+
+                        string resumeHint = item.IsExpired ? "유효시간 만료로 이어받기 불가" : "다시 수신을 누르면 이어받기됩니다";
+                        string errPrefix = isDisconnect ? "네트워크 연결 끊김" : (isIntegrity ? "데이터 무결성/복호화 오류" : (isDisk ? "디스크 접근/저장 오류" : "수신 중 오류"));
+                        string errMsg = $"{errPrefix}: {ex.Message} (현재까지 받은 진행률: {item.ProgressPercentage:0.0}%, {saved}/{item.TotalChunks} 패킷 보관됨 - {resumeHint})";
+
+                        item.Status = errStatus;
                         item.LastErrorCode = errCode;
                         item.LastErrorMessage = errMsg;
                         RaiseError(errCode, item.ChId, item.MsgId, item.PeerId, item.PeerName, errMsg, ex);
-                        RaiseProgress(item, chunkSize, TransferStatus.Error, errMsg, null, errCode);
+                        RaiseProgress(item, chunkSize, errStatus, errMsg, null, errCode);
                     }
                 }
                 finally
                 {
-                    item.Stream = null;
-                    item.Client = null;
+                    if (ReferenceEquals(item.Client, client))
+                    {
+                        item.IsPaused = false;
+                        item.IsPausedBySender = false;
+                        item.Crypto = null;
+                        item.Stream = null;
+                        item.Client = null;
+                    }
                 }
             }
         }
 
         private async Task SendControlAsync(P2PReceiverItem item, P2PCommand cmd, int chunkIndex)
         {
-            if (item.Stream == null) return;
+            var stream = item.Stream;
+            var crypto = item.Crypto;
+            if (stream == null || crypto == null) return;
+
             await item.WriteLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                await FrameStreamHelper.WriteControlFrameAsync(item.Stream, cmd, chunkIndex, null, CancellationToken.None).ConfigureAwait(false);
+                await FrameStreamHelper.WriteControlFrameAsync(stream, crypto, cmd, chunkIndex, null, CancellationToken.None).ConfigureAwait(false);
             }
             catch { }
             finally
