@@ -37,7 +37,8 @@ namespace P2PSampleApp
             {
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    AppendSenderLog($"   -> [OnProgress] 상태={e.Status} | 수신자={e.PeerName}({e.PeerId}) | chID={e.ChId}, msgID={e.MsgId} | 진행률={e.ProgressPercentage:0.0}% ({e.CurrentChunkIndex}/{e.TotalChunks}) | 남은유효시간={e.RemainingValidTime:mm\\:ss} | {e.Message}");
+                    string revertTag = e.IsSenderStatusRevertEvent ? " [5초후 상태복귀]" : "";
+                    AppendSenderLog($"   -> [OnProgress] 송신대표={e.SenderStatusText}({e.SenderStatus}){revertTag} | 세션상태={e.Status} | 수신자={e.PeerName}({e.PeerId}) | chID={e.ChId}, msgID={e.MsgId} | 진행률={e.ProgressPercentage:0.0}% ({e.CurrentChunkIndex}/{e.TotalChunks}) | {e.Message}");
                 }));
             };
 
@@ -82,7 +83,7 @@ namespace P2PSampleApp
             };
 
             AppendSenderLog("=== [안내] 1. '서버 시작(포트 오픈)' 클릭 -> 2. '파일 + chID/msgID 등록' 클릭 ===");
-            AppendReceiverLog("=== [안내] 서버 주소, 사번(peerID), 이름(peerName), 채널ID(chID), 파일ID(msgID) 입력 후 '수신 시작' 클릭 ===");
+            AppendReceiverLog("=== [안내] 1. '1. 수신 파일 등록 (Register)' 클릭 -> 2. '2. 다운로드 시작 (Start)' 클릭 ===");
         }
 
         // =====================================================================
@@ -207,10 +208,11 @@ namespace P2PSampleApp
         private void BtnShowSenderList_Click(object sender, RoutedEventArgs e)
         {
             var registeredFiles = _sender.GetRegisteredFiles();
-            AppendSenderLog($"=== [1. 등록된 송신 파일 목록: 총 {registeredFiles.Count}개] ===");
+            AppendSenderLog($"=== [1. 등록된 송신 파일 목록 및 대표상태(GetSenderFileStatus): 총 {registeredFiles.Count}개] ===");
             foreach (var f in registeredFiles)
             {
-                AppendSenderLog($"   * chID:{f.ChId} | msgID:{f.MsgId} | 파일명:{f.FileName} ({P2PSenderNode.FormatBytes(f.FileSize)}) | 상태:{f.Status} | 유효시간:{f.RemainingValidTimeText} (만료여부:{f.IsExpired})");
+                var st = _sender.GetSenderFileStatus(f.ChId, f.MsgId);
+                AppendSenderLog($"   * chID:{f.ChId} | msgID:{f.MsgId} | 파일명:{f.FileName} ({P2PSenderNode.FormatBytes(f.FileSize)}) | 대표상태:{st.StatusText}({st.Status}, 기본:{st.BaseStatus}) | 전송중:{st.ActiveTransferringCount}명 | 유효시간:{f.RemainingValidTimeText}");
             }
 
             var transferList = _sender.GetSenderTransferList();
@@ -219,6 +221,16 @@ namespace P2PSampleApp
             {
                 AppendSenderLog($"   * 수신자:{t.PeerName}({t.PeerId}) | chID:{t.ChId} | msgID:{t.MsgId} ({t.FileName}) | 상태:{t.Status} | 진행률:{t.ProgressPercentage:0.0}% ({t.CurrentChunkIndex}/{t.TotalChunks}) | 유효시간:{t.RemainingValidTimeText}");
             }
+        }
+
+        private void BtnSenderPauseAll_Click(object sender, RoutedEventArgs e)
+        {
+            _sender.PauseTransfer();
+        }
+
+        private void BtnSenderResumeAll_Click(object sender, RoutedEventArgs e)
+        {
+            _sender.ResumeTransfer();
         }
 
         private void BtnCancelSenderTransfer_Click(object sender, RoutedEventArgs e)
@@ -253,7 +265,7 @@ namespace P2PSampleApp
         // [2] 수신자 (클라이언트) API 호출부 (내부 리스트로 여러 Receiver 자동 관리)
         // =====================================================================
 
-        private void BtnStartReceive_Click(object sender, RoutedEventArgs e)
+        private void BtnRegisterReceive_Click(object sender, RoutedEventArgs e)
         {
             string serverIp = TxtTargetServerIp.Text.Trim();
             int serverPort = int.TryParse(TxtTargetServerPort.Text.Trim(), out int p) ? p : -1;
@@ -263,8 +275,18 @@ namespace P2PSampleApp
             string msgId = TxtRequestMsgId.Text.Trim();  // 파일ID (msgID)
             string folder = TxtDownloadFolder.Text.Trim();
 
-            // 잘못된 포트/IP, 미등록 msgID, 네트워크 미연결 등 모든 오류가 내부에서 안전하게 처리되고 로그로 출력됨
-            _ = _receiverManager.StartDownloadAsync(serverIp, serverPort, peerId, peerName, chId, msgId, folder);
+            // [1단계] 수신 목록에 등록만 수행 (다운로드는 시작하지 않음, 상태: Ready)
+            _receiverManager.TryRegisterReceiveFile(serverIp, serverPort, peerId, peerName, chId, msgId, folder, out _, out _);
+        }
+
+        private void BtnStartReceive_Click(object sender, RoutedEventArgs e)
+        {
+            string chId = TxtRequestChId.Text.Trim();    // 채널ID (chID)
+            string msgId = TxtRequestMsgId.Text.Trim();  // 파일ID (msgID)
+            string folder = TxtDownloadFolder.Text.Trim();
+
+            // [2단계] 미리 등록해 둔 (chID, msgID) 파일의 다운로드를 시작
+            _ = _receiverManager.StartDownloadAsync(chId, msgId, folder);
         }
 
         /// <summary>
@@ -300,13 +322,16 @@ namespace P2PSampleApp
             string chId = TxtRequestChId.Text.Trim();
             string folder = TxtDownloadFolder.Text.Trim();
 
-            // 5개의 파일(MSG_1001 ~ MSG_1005)을 같은 폴더에 원래 파일명(SampleData_1.bin ~ SampleData_5.bin) 그대로 동시 수신
+            // 5개의 파일(MSG_1001 ~ MSG_1005)을 먼저 수신 목록에 등록(RegisterReceiveFile)한 뒤 다운로드 시작(StartDownloadAsync)
             // (동시제한 3개는 즉시 전송되고, 나머지 2개는 대기열 후 자동 전송됨)
-            _ = _receiverManager.StartDownloadAsync(serverIp, serverPort, "EMP_2001", "홍길동", chId, "MSG_1001", folder);
-            _ = _receiverManager.StartDownloadAsync(serverIp, serverPort, "EMP_2002", "김철수", chId, "MSG_1002", folder);
-            _ = _receiverManager.StartDownloadAsync(serverIp, serverPort, "EMP_2003", "이영희", chId, "MSG_1003", folder);
-            _ = _receiverManager.StartDownloadAsync(serverIp, serverPort, "EMP_2004", "박민수", chId, "MSG_1004", folder);
-            _ = _receiverManager.StartDownloadAsync(serverIp, serverPort, "EMP_2005", "최지훈", chId, "MSG_1005", folder);
+            string[] peerIds = { "EMP_2001", "EMP_2002", "EMP_2003", "EMP_2004", "EMP_2005" };
+            string[] peerNames = { "홍길동", "김철수", "이영희", "박민수", "최지훈" };
+            for (int i = 0; i < 5; i++)
+            {
+                string msgId = $"MSG_100{i + 1}";
+                _receiverManager.RegisterReceiveFile(serverIp, serverPort, peerIds[i], peerNames[i], chId, msgId, folder);
+                _ = _receiverManager.StartDownloadAsync(chId, msgId);
+            }
         }
 
         /// <summary>
