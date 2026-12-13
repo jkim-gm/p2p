@@ -21,7 +21,7 @@ namespace P2PTransferLib
                 SpeedLimitKbps = 0
             };
 
-            var receiver = new P2PReceiverNode();
+            var receiver = new P2PReceiver();
 
             try
             {
@@ -41,11 +41,17 @@ namespace P2PTransferLib
 
                 string dlDir = Path.Combine(tempRoot, "Downloads");
 
-                // 서로 다른 파일 2개를 같은 폴더에 원래 파일명 그대로(FileA.bin, FileB.bin) 동시 다운로드
+                // Concurrently download 2 different files into the same folder using their original filenames (FileA.bin, FileB.bin)
                 var t1 = receiver.StartDownloadAsync("127.0.0.1", testP2PPort, "EMP_101", "김철수", "CH_01", "MSG_001", dlDir);
                 var t2 = receiver.StartDownloadAsync("127.0.0.1", testP2PPort, "EMP_101", "김철수", "CH_01", "MSG_002", dlDir);
 
-                await Task.WhenAll(t1, t2);
+                var items = await Task.WhenAll(t1, t2).ConfigureAwait(false);
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (DateTime.UtcNow < deadline &&
+                       (items[0].mStatus != TransferStatus.Completed || items[1].mStatus != TransferStatus.Completed))
+                {
+                    await Task.Delay(50).ConfigureAwait(false);
+                }
 
                 byte[] recv1 = File.ReadAllBytes(Path.Combine(dlDir, "FileA.bin"));
                 byte[] recv2 = File.ReadAllBytes(Path.Combine(dlDir, "FileB.bin"));
