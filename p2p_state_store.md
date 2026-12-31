@@ -81,3 +81,71 @@ store.UnregisterSendAndRemoveState(P2PSenderNode.Instance, chId, msgId);
   - 수신 복구 시 자동 접속 없이 `Paused` 상태 + `.part` 진행률(9/32 청크)만 복원 → 수동 `ResumeReceiverAsync` 호출 시 9번 청크부터 이어받아 완료(SHA-256 100% 일치) + 완료 후 자동 삭제
   - `mRegDate` 만료 건은 송신/수신 모두 등록 제외 + 로컬 삭제 + `onExpired` 콜백 호출 확인
   - `UnregisterReceiveAndRemoveState` / `UnregisterSendAndRemoveState` 정상 동작 확인
+
+
+
+
+
+
+
+
+Created P2PReceiverLimit.cs
+Created ReceiverLimitVerify.cs
+Ran compile P2PTransferLib and run receiver limit verification tests
+
+기존 파일(`P2PSender.cs`, `P2PReceiver.cs`, `P2PStateStore.cs` 등)은 전혀 수정하지 않고, 확장 메서드로 별도 파일에 작성했습니다. 나중에 호출부에서 **함수 이름만 교체**하면 바로 동작합니다.
+
+- 신규 파일: [P2PReceiverLimit.cs](file:///e:/_antigravity/p2p/P2PTransferLib/P2PReceiverLimit.cs) (`DefaultMaxConcurrentDownloads = 3`, 대기열 없음, 초과 시 즉시 리턴)
+
+---
+
+### 주요 동작 규칙
+- **동시 카운트 대상**: 실제 수신/연결 중인 항목(`Connecting`, `WaitingQueue`, `Transferring`, `Merging`)만 카운트합니다. (`Paused` / `PausedBySender`는 기본적으로 제외되어, 일시정지된 항목이 새 수신을 막지 않습니다.)
+- **초과 시 동작**: TCP 연결을 시도하지 않고 즉시 리턴합니다.
+- **동시 클릭 방어**: 내부 락 + 진행 중 키 추적으로 버튼 연타/병렬 호출 시에도 3개 초과를 엄격히 차단합니다.
+
+---
+
+### 함수 교체 방법
+
+```csharp
+// (선택) 기본 최대 동시 수신 개수 변경 (기본값: 3)
+P2PReceiverLimitExtensions.DefaultMaxConcurrentDownloads = 3;
+
+// 1) 기존 StartDownloadAsync -> 이름만 교체 (초과 시 null 리턴)
+var item = await _receiver.StartDownloadWithLimitAsync(
+    chId, msgId, downloadFolder,
+    onLimitExceeded: res => MessageBox.Show(res.mMessage));
+
+// 2) 상세 결과(mIsLimitExceeded, mActiveCount, mMessage)가 필요할 때
+var res = await _receiver.TryStartDownloadWithLimitAsync(chId, msgId, downloadFolder);
+if (res.mIsLimitExceeded)
+{
+    MessageBox.Show(res.mMessage); // "최대 동시 수신 개수(3개)에 도달했습니다 (현재 3개 수신 중)."
+    return;
+}
+
+// 3) 기존 ResumeDownload -> 이름만 교체
+if (!_receiver.TryResumeDownloadWithLimit(chId, msgId, out string limitMsg))
+{
+    MessageBox.Show(limitMsg);
+}
+
+// 4) P2PStateStore 복원 항목 이어받기 시
+var resumeRes = await P2PStateStore.Instance.TryResumeReceiverWithLimitAsync(_receiver, chId, msgId);
+if (resumeRes.mIsLimitExceeded)
+{
+    MessageBox.Show(resumeRes.mMessage);
+}
+
+// 5) 단순 조회용
+int activeCount = _receiver.GetConcurrentDownloadCount();
+bool canStart = _receiver.CanStartDownload();
+```
+
+---
+
+### 검증 결과
+- `csc` (`.NET 4.6.1`, C# 7.3, `/warn:4`) 컴파일 **오류 0 / 경고 0**
+- 테스트 **10/10 통과**: 3개 정상 수신 → 4번째 즉시 차단(`mIsLimitExceeded = true`) → 1개 일시정지 후 4번째 허용 → 3개 진행 중 일시정지 항목 재개 차단 → 5개 동시 병렬 호출 시 정확히 3개 허용 / 2개 차단 확인
+
